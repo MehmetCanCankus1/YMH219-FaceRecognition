@@ -1,0 +1,35 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <!-- Mac/Linux üzerinde Windows hedefli projeyi derleyebilmek için -->
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="OpenCvSharp4" Version="4.13.0.20261107" />
+    <PackageReference Include="OpenCvSharp4.Extensions" Version="4.13.0.20261107" />
+    <PackageReference Include="OpenCvSharp4.runtime.win" Version="4.13.0.20261107" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Haar cascade yüz modeli: derlemede çıktı klasörüne (bin/.../Models) kopyalanır -->
+    <None Update="Models\haarcascade_frontalface_default.xml">
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+    </None>
+  </ItemGroup>
+
+  <!-- OpenCvSharp paketindeki isteğe bağlı kod analizcisi (analyzer) .NET 8 SDK derleyicisinden
+       yeni bir sürüm için yazıldığı için CS9057 uyarısı veriyor. Yalnızca bu analizci derlemeden
+       çıkarılır; OpenCvSharp kütüphanesinin kendisi normal şekilde kullanılır. -->
+  <Target Name="RemoveOpenCvSharpAnalyzer" BeforeTargets="CoreCompile">
+    <ItemGroup>
+      <Analyzer Remove="@(Analyzer)" Condition="'%(Filename)' == 'OpenCvSharp.Analyzers'" />
+    </ItemGroup>
+  </Target>
+
+</Project>
