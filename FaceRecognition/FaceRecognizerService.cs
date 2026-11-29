@@ -62,6 +62,33 @@ public sealed class FaceRecognizerService : IDisposable
     }
 
     /// <summary>
+    /// Hazırlanmış yüz görüntüsünü Faces/&lt;etiket&gt;/ altına PNG olarak kaydeder.
+    /// Etiket adı geçersizse ArgumentException fırlatır. Kaydedilen dosyanın yolunu döndürür.
+    /// </summary>
+    public static string SaveSample(string label, Mat preparedFace)
+    {
+        label = label.Trim();
+        if (label.Length == 0)
+        {
+            throw new ArgumentException("Etiket adı boş olamaz.");
+        }
+        if (label.Length > 30 || label.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || label.StartsWith('.'))
+        {
+            throw new ArgumentException(
+                "Etiket adı en fazla 30 karakter olmalı ve \\ / : * ? \" < > | gibi karakterler içermemelidir.");
+        }
+
+        string dir = Path.Combine(FacesRoot, label);
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, $"{DateTime.Now:yyyyMMdd_HHmmss_fff}.png");
+
+        // Cv2.ImWrite Türkçe karakterli yollarda sorun çıkarabildiği için önce belleğe kodlanır
+        Cv2.ImEncode(".png", preparedFace, out byte[] png);
+        File.WriteAllBytes(path, png);
+        return path;
+    }
+
+    /// <summary>
     /// Faces/ altındaki etiket klasörlerini ve her birindeki örnek sayısını döndürür.
     /// </summary>
     public static Dictionary<string, int> CountSamples()

@@ -21,6 +21,10 @@ public class MainForm : Form
     // Bir kare ekrana henüz aktarılmadıysa yenisi işlenmez (kuyruk birikmesin)
     private int frameInFlight;
 
+    // Örnek kaydetmek için son ham (çizimsiz) görüntü: kamera karesi ya da seçilen resim
+    private Mat? lastImage;
+    private readonly object lastImageLock = new();
+
     // Arayüz elemanları
     private readonly PictureBox pictureBox;
     private readonly Button cameraStartButton;
@@ -31,13 +35,17 @@ public class MainForm : Form
     private readonly Label recognizedLabel;
     private readonly Label modelInfoLabel;
     private readonly NumericUpDown thresholdInput;
+    private readonly TextBox labelTextBox;
+    private readonly Button saveSampleButton;
+    private readonly Button trainButton;
+    private readonly Label samplesLabel;
 
     public MainForm()
     {
         // Pencere ayarları
         Text = "Face Recognition - YMH219";
-        ClientSize = new System.Drawing.Size(1000, 620);
-        MinimumSize = new System.Drawing.Size(900, 560);
+        ClientSize = new System.Drawing.Size(1040, 720);
+        MinimumSize = new System.Drawing.Size(900, 600);
         StartPosition = FormStartPosition.CenterScreen;
 
         // Solda görüntü alanı
@@ -76,10 +84,28 @@ public class MainForm : Form
         AddToGroup(recognitionGroup, recognizedLabel, thresholdRow, modelInfoLabel);
         thresholdInput.ValueChanged += (_, _) => recognizer.Threshold = (double)thresholdInput.Value;
 
+        // Veri ekleme bölümü: etiket adı, örnek kaydet, modeli eğit
+        var dataGroup = MakeGroup("Veri Ekleme", 270);
+        labelTextBox = new TextBox { Width = 225, MaxLength = 30, PlaceholderText = "Etiket (kişi) adı, örn. Ali" };
+        saveSampleButton = MakeButton("Yüz Örneği Kaydet");
+        trainButton = MakeButton("Modeli Eğit");
+        samplesLabel = new Label { AutoSize = true, MaximumSize = new System.Drawing.Size(225, 0), Margin = new Padding(3, 6, 3, 3) };
+        var consentLabel = new Label
+        {
+            Text = "Yalnızca izin veren gönüllülerin yüzlerini kaydedin. Örnekler yalnızca bu bilgisayarda saklanır.",
+            AutoSize = true,
+            MaximumSize = new System.Drawing.Size(225, 0),
+            ForeColor = Color.DimGray,
+            Margin = new Padding(3, 6, 3, 3)
+        };
+        AddToGroup(dataGroup, labelTextBox, saveSampleButton, trainButton, samplesLabel, consentLabel);
+        saveSampleButton.Click += (_, _) => SaveSample();
+        trainButton.Click += async (_, _) => await TrainModelAsync();
+
         faceCountLabel = new Label { AutoSize = true, Font = new Font(Font.FontFamily, 11, FontStyle.Bold), Margin = new Padding(3, 10, 3, 3) };
         statusLabel = new Label { AutoSize = true, MaximumSize = new System.Drawing.Size(250, 0), Margin = new Padding(3, 6, 3, 3) };
 
-        sidePanel.Controls.AddRange(new Control[] { sourceGroup, recognitionGroup, faceCountLabel, statusLabel });
+        sidePanel.Controls.AddRange(new Control[] { sourceGroup, recognitionGroup, dataGroup, faceCountLabel, statusLabel });
 
         Controls.Add(pictureBox);
         Controls.Add(sidePanel);
@@ -108,6 +134,7 @@ public class MainForm : Form
         // Daha önce eğitilmiş model varsa yükle
         recognizer.TryLoadSavedModel();
         UpdateModelInfo();
+        UpdateSampleCounts();
 
         UpdateFaceCount(0);
         recognizedLabel.Text = "Tanınan: -";
@@ -307,6 +334,7 @@ public class MainForm : Form
 
         try
         {
+            SetLastImage(frame);                    // Örnek kaydı için çizimsiz kopya
             using var work = frame.Clone();
             var result = ProcessImage(work);        // Ağır iş arka planda yapılır
             var bitmap = Render(work, result);
@@ -371,6 +399,7 @@ public class MainForm : Form
                 throw new InvalidDataException("Dosya bir resim olarak okunamadı.");
             }
 
+            SetLastImage(image);                    // Örnek kaydı için çizimsiz kopya
             var result = ProcessImage(image);
             ShowBitmap(Render(image, result));
             UpdateFaceCount(result.Faces.Count);
@@ -384,6 +413,141 @@ public class MainForm : Form
         }
     }
 
+    // ---------- Veri ekleme ve eğitim ----------
+
+    // Son ham görüntüyü sakla (eski kopyayı serbest bırak)
+    private void SetLastImage(Mat image)
+    {
+        var copy = image.Clone();
+        lock (lastImageLock)
+        {
+            lastImage?.Dispose();
+            lastImage = copy;
+        }
+    }
+
+    // "Yüz Örneği Kaydet": görüntüdeki yüzü seçili etiketin klasörüne kaydet
+    private void SaveSample()
+    {
+        string label = labelTextBox.Text.Trim();
+        if (label.Length == 0)
+        {
+            Warn("Etiket gerekli", "Önce örneğin kime ait olduğunu belirten bir etiket (kişi adı) yazın.");
+            labelTextBox.Focus();
+            return;
+        }
+        if (detector == null)
+        {
+            Warn("Yüz algılama kapalı", "Yüz algılama modeli yüklenemediği için örnek kaydedilemiyor.");
+            return;
+        }
+
+        // Son görüntünün kopyasını al (kamera bu sırada yeni kare yazabilir)
+        Mat? snapshot;
+        lock (lastImageLock)
+        {
+            snapshot = lastImage?.Clone();
+        }
+        if (snapshot == null)
+        {
+            Warn("Görüntü yok", "Önce kamerayı başlatın ya da bir görüntü seçin.");
+            return;
+        }
+
+        using (snapshot)
+        {
+            var faces = detector.DetectFaces(snapshot);
+            if (faces.Length == 0)
+            {
+                Warn("Yüz bulunamadı", "Görüntüde yüz bulunamadı. Yüzünüzü kameraya düz ve iyi ışıkta tutup tekrar deneyin.");
+                return;
+            }
+
+            // Birden fazla yüz varsa en büyüğü (kameraya en yakın olan) kaydedilir
+            var face = faces.OrderByDescending(f => f.Width * f.Height).First();
+
+            try
+            {
+                using var region = new Mat(snapshot, face);
+                using var prepared = FaceRecognizerService.Preprocess(region);
+                FaceRecognizerService.SaveSample(label, prepared);
+            }
+            catch (ArgumentException ex)
+            {
+                Warn("Geçersiz etiket", ex.Message);
+                return;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OpenCVException)
+            {
+                Warn("Kaydedilemedi", $"Yüz örneği kaydedilemedi:\n{ex.Message}");
+                return;
+            }
+
+            int count = UpdateSampleCounts().GetValueOrDefault(label);
+            string note = faces.Length > 1 ? $" ({faces.Length} yüzden en büyüğü)" : "";
+            string need = count < FaceRecognizerService.MinSamplesPerLabel
+                ? $" En az {FaceRecognizerService.MinSamplesPerLabel} örnek önerilir."
+                : "";
+            SetStatus($"'{label}' için örnek kaydedildi{note}. Toplam: {count}.{need}");
+        }
+    }
+
+    // "Modeli Eğit": örneklerle LBPH modelini arka planda eğit
+    private async Task TrainModelAsync()
+    {
+        trainButton.Enabled = false;
+        SetStatus("Model eğitiliyor...");
+        try
+        {
+            var (labels, samples) = await Task.Run(() => recognizer.Train()); // Arayüz donmasın
+            UpdateModelInfo();
+
+            // Az örnekli kişiler eğitime alınmaz; kullanıcıya söyle
+            var skipped = UpdateSampleCounts()
+                .Where(c => c.Value < FaceRecognizerService.MinSamplesPerLabel)
+                .Select(c => $"{c.Key} ({c.Value})")
+                .ToList();
+            string skippedNote = skipped.Count == 0
+                ? ""
+                : $"\n\nYetersiz örnek nedeniyle atlananlar: {string.Join(", ", skipped)}";
+
+            SetStatus($"Model eğitildi: {labels} kişi, {samples} örnek.");
+            MessageBox.Show(this, $"Model eğitildi.\n\nKişi sayısı: {labels}\nÖrnek sayısı: {samples}{skippedNote}",
+                "Modeli Eğit", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        }
+        catch (InvalidOperationException ex)
+        {
+            // Yeterli örnek yok: ne eksik olduğunu göster
+            SetStatus("Eğitim yapılamadı: yeterli örnek yok.");
+            Warn("Yeterli örnek yok", ex.Message);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or OpenCVException
+                                       or DllNotFoundException or TypeInitializationException)
+        {
+            SetStatus("Eğitim sırasında hata oluştu.");
+            Warn("Eğitim hatası", $"Model eğitilemedi:\n{ex.Message}");
+        }
+        finally
+        {
+            trainButton.Enabled = true;
+        }
+    }
+
+    // Kişi başına örnek sayılarını yan panelde göster ve döndür
+    private Dictionary<string, int> UpdateSampleCounts()
+    {
+        var counts = FaceRecognizerService.CountSamples();
+        samplesLabel.Text = counts.Count == 0
+            ? $"Henüz örnek yok. En az {FaceRecognizerService.MinLabels} kişi için " +
+              $"kişi başına {FaceRecognizerService.MinSamplesPerLabel}+ örnek kaydedin."
+            : "Örnekler:\n" + string.Join("\n", counts.Select(c =>
+                $"  • {c.Key}: {c.Value}{(c.Value < FaceRecognizerService.MinSamplesPerLabel ? " (az)" : "")}"));
+        return counts;
+    }
+
+    private void Warn(string title, string text) =>
+        MessageBox.Show(this, text, title, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+
     // Pencere kapanırken kamerayı ve modelleri serbest bırak
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
@@ -391,6 +555,11 @@ public class MainForm : Form
         camera.Dispose();
         detector?.Dispose();
         recognizer.Dispose();
+        lock (lastImageLock)
+        {
+            lastImage?.Dispose();
+            lastImage = null;
+        }
         pictureBox.Image?.Dispose();
         base.OnFormClosing(e);
     }
