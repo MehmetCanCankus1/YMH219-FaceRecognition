@@ -10,6 +10,13 @@ public class MainForm : Form
 {
     private readonly FaceDetector? detector; // Model yüklenemezse null kalır
     private readonly CameraService camera = new();
+    private readonly FaceRecognizerService recognizer = new();
+
+    // Bir yüz için çizilecek bilgi: dikdörtgen, üstüne yazılacak metin, renk
+    private sealed record FaceAnnotation(Rect Box, string Text, Color Color);
+
+    // Bir karenin işlenme sonucu
+    private sealed record FrameResult(List<FaceAnnotation> Faces, string Summary);
 
     // Bir kare ekrana henüz aktarılmadıysa yenisi işlenmez (kuyruk birikmesin)
     private int frameInFlight;
@@ -21,6 +28,9 @@ public class MainForm : Form
     private readonly Button openImageButton;
     private readonly Label faceCountLabel;
     private readonly Label statusLabel;
+    private readonly Label recognizedLabel;
+    private readonly Label modelInfoLabel;
+    private readonly NumericUpDown thresholdInput;
 
     public MainForm()
     {
@@ -55,10 +65,21 @@ public class MainForm : Form
         openImageButton = MakeButton("Görüntü Seç");
         AddToGroup(sourceGroup, cameraStartButton, cameraStopButton, openImageButton);
 
+        // Tanıma bölümü: sonuç, eşik değeri, model bilgisi
+        var recognitionGroup = MakeGroup("Tanıma (LBPH)", 170);
+        recognizedLabel = new Label { AutoSize = true, MaximumSize = new System.Drawing.Size(225, 0), Font = new Font(Font.FontFamily, 11, FontStyle.Bold) };
+        var thresholdRow = new FlowLayoutPanel { AutoSize = true, WrapContents = false, Margin = new Padding(0, 6, 0, 0) };
+        thresholdInput = new NumericUpDown { Minimum = 10, Maximum = 300, Increment = 5, Value = (decimal)recognizer.Threshold, Width = 70 };
+        thresholdRow.Controls.Add(new Label { Text = "Eşik (uzaklık):", AutoSize = true, Margin = new Padding(3, 6, 3, 3) });
+        thresholdRow.Controls.Add(thresholdInput);
+        modelInfoLabel = new Label { AutoSize = true, MaximumSize = new System.Drawing.Size(225, 0), ForeColor = Color.DimGray, Margin = new Padding(3, 6, 3, 3) };
+        AddToGroup(recognitionGroup, recognizedLabel, thresholdRow, modelInfoLabel);
+        thresholdInput.ValueChanged += (_, _) => recognizer.Threshold = (double)thresholdInput.Value;
+
         faceCountLabel = new Label { AutoSize = true, Font = new Font(Font.FontFamily, 11, FontStyle.Bold), Margin = new Padding(3, 10, 3, 3) };
         statusLabel = new Label { AutoSize = true, MaximumSize = new System.Drawing.Size(250, 0), Margin = new Padding(3, 6, 3, 3) };
 
-        sidePanel.Controls.AddRange(new Control[] { sourceGroup, faceCountLabel, statusLabel });
+        sidePanel.Controls.AddRange(new Control[] { sourceGroup, recognitionGroup, faceCountLabel, statusLabel });
 
         Controls.Add(pictureBox);
         Controls.Add(sidePanel);
@@ -84,7 +105,12 @@ public class MainForm : Form
             MessageBox.Show(this, ex.Message, "Yüz algılama modeli", MessageBoxButtons.OK, MessageBoxIcon.Error);
         }
 
+        // Daha önce eğitilmiş model varsa yükle
+        recognizer.TryLoadSavedModel();
+        UpdateModelInfo();
+
         UpdateFaceCount(0);
+        recognizedLabel.Text = "Tanınan: -";
         UpdateButtons();
     }
 
@@ -155,17 +181,92 @@ public class MainForm : Form
 
     // ---------- Görüntü işleme ----------
 
-    // Görüntüdeki yüzleri bul ve işaretle; bulunan yüz sayısını döndür
-    private int ProcessImage(Mat image)
+    /// <summary>
+    /// Görüntüdeki yüzleri bulur, model eğitildiyse her yüzü tanır ve dikdörtgenleri çizer.
+    /// Arka plan thread'inden de çağrılabilir (arayüze dokunmaz).
+    /// </summary>
+    private FrameResult ProcessImage(Mat image)
     {
+        var result = new List<FaceAnnotation>();
         if (detector == null)
         {
-            return 0;
+            return new FrameResult(result, "Yüz algılama kapalı");
         }
 
         var faces = detector.DetectFaces(image);
-        FaceDetector.DrawFaces(image, faces);
-        return faces.Length;
+        bool trained = recognizer.IsTrained;
+
+        foreach (var face in faces)
+        {
+            if (!trained)
+            {
+                result.Add(new FaceAnnotation(face, "Yüz", Color.Gold)); // Model yok: sadece algıla
+                continue;
+            }
+
+            using var region = new Mat(image, face);              // Yüz bölgesi (kopyalamadan)
+            using var prepared = FaceRecognizerService.Preprocess(region);
+            var prediction = recognizer.Predict(prepared);
+            if (prediction == null)
+            {
+                result.Add(new FaceAnnotation(face, "Yüz", Color.Gold));
+                continue;
+            }
+
+            string text = $"{prediction.Label} ({prediction.Distance:0.0})";
+            result.Add(new FaceAnnotation(face, text, prediction.IsKnown ? Color.LimeGreen : Color.Red));
+        }
+
+        // Dikdörtgenler OpenCV ile çizilir
+        foreach (var annotation in result)
+        {
+            var c = annotation.Color;
+            Cv2.Rectangle(image, annotation.Box, new Scalar(c.B, c.G, c.R), thickness: 2);
+        }
+
+        string summary = result.Count == 0
+            ? "Tanınan: -"
+            : !trained
+                ? "Tanınan: model eğitilmedi"
+                : "Tanınan: " + string.Join(", ", result.Select(a => a.Text));
+        return new FrameResult(result, summary);
+    }
+
+    /// <summary>
+    /// Mat'i Bitmap'e çevirir ve etiket metinlerini yüzlerin üstüne yazar.
+    /// Metin System.Drawing ile yazılır çünkü OpenCV'nin PutText'i Türkçe karakterleri (ş, ğ, ı) çizemez.
+    /// </summary>
+    private static Bitmap Render(Mat image, FrameResult result)
+    {
+        var bitmap = BitmapConverter.ToBitmap(image);
+        if (result.Faces.Count == 0)
+        {
+            return bitmap;
+        }
+
+        using var g = Graphics.FromImage(bitmap);
+        float fontSize = Math.Max(16f, image.Width / 40f); // Büyük görüntüde büyük yazı
+        using var font = new Font("Segoe UI", fontSize, FontStyle.Bold, GraphicsUnit.Pixel);
+
+        foreach (var annotation in result.Faces)
+        {
+            var textSize = g.MeasureString(annotation.Text, font);
+            float x = annotation.Box.X;
+            float y = Math.Max(0, annotation.Box.Y - textSize.Height - 2); // Dikdörtgenin hemen üstü
+
+            using var background = new SolidBrush(annotation.Color);
+            g.FillRectangle(background, x, y, textSize.Width, textSize.Height);
+            g.DrawString(annotation.Text, font, Brushes.Black, x, y);
+        }
+        return bitmap;
+    }
+
+    // Model durumunu yan panelde göster
+    private void UpdateModelInfo()
+    {
+        modelInfoLabel.Text = recognizer.IsTrained
+            ? $"Model eğitili: {string.Join(", ", recognizer.TrainedLabels)}"
+            : "Model henüz eğitilmedi. Yüzler yalnızca algılanır (sarı).";
     }
 
     // ---------- Kamera ----------
@@ -207,13 +308,14 @@ public class MainForm : Form
         try
         {
             using var work = frame.Clone();
-            int count = ProcessImage(work);         // Ağır iş arka planda yapılır
-            var bitmap = BitmapConverter.ToBitmap(work);
+            var result = ProcessImage(work);        // Ağır iş arka planda yapılır
+            var bitmap = Render(work, result);
 
             bool queued = RunOnUi(() =>
             {
                 ShowBitmap(bitmap);
-                UpdateFaceCount(count);
+                UpdateFaceCount(result.Faces.Count);
+                recognizedLabel.Text = result.Summary;
                 Interlocked.Exchange(ref frameInFlight, 0);
             });
 
@@ -269,9 +371,10 @@ public class MainForm : Form
                 throw new InvalidDataException("Dosya bir resim olarak okunamadı.");
             }
 
-            int count = ProcessImage(image);
-            ShowBitmap(BitmapConverter.ToBitmap(image));
-            UpdateFaceCount(count);
+            var result = ProcessImage(image);
+            ShowBitmap(Render(image, result));
+            UpdateFaceCount(result.Faces.Count);
+            recognizedLabel.Text = result.Summary;
             SetStatus($"Görüntü: {Path.GetFileName(dialog.FileName)}");
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or OpenCVException)
@@ -281,12 +384,13 @@ public class MainForm : Form
         }
     }
 
-    // Pencere kapanırken kamerayı ve modeli serbest bırak
+    // Pencere kapanırken kamerayı ve modelleri serbest bırak
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
         camera.FrameCaptured -= OnFrameCaptured;
         camera.Dispose();
         detector?.Dispose();
+        recognizer.Dispose();
         pictureBox.Image?.Dispose();
         base.OnFormClosing(e);
     }
